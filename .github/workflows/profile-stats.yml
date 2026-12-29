@@ -54,7 +54,7 @@ jobs:
           NY = ZoneInfo("America/New_York")
           # Personal lower-bound estimate including work done offline through Dec 28.
           # Choose None for the independent activity-only estimate instead.
-          PERSONAL_HOURS = 10_000
+          PERSONAL_HOURS = 10_763
           CUTOFF = int(datetime(2026, 12, 29, tzinfo=NY).timestamp())
           CACHE = Path("public-metrics.json")
           notes = Counter()
