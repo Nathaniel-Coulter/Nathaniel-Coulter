@@ -19,113 +19,431 @@ jobs:
   refresh:
     if: github.repository == 'Nathaniel-Coulter/Nathaniel-Coulter' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 35
     steps:
-      - name: Read public GitHub stats and save the card if changed
+      - name: Reuse public commit measurements
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: public-metrics.json
+          key: profile-metrics-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            profile-metrics-v2-
+
+      - name: Count lifetime contributions and estimate coding effort
         env:
           GH_TOKEN: ${{ github.token }}
+          # Optional. Use only if you want the public aggregate to include
+          # additional contributions visible to your read-only credential.
+          PROFILE_READ: ${{ secrets.PROFILE_STATS_READ_TOKEN }}
         shell: bash
         run: |
           python3 - <<'PY'
-          import base64
-          import json
-          import os
+          import base64, json, math, os, re, subprocess, tempfile, time
           import xml.etree.ElementTree as ET
+          from collections import Counter, defaultdict
+          from datetime import datetime, timezone
+          from pathlib import Path, PurePosixPath
           from urllib.error import HTTPError
+          from urllib.parse import urlencode
           from urllib.request import Request, urlopen
+          from zoneinfo import ZoneInfo
 
-          owner = "Nathaniel-Coulter"
-          target = f"/repos/{owner}/{owner}/contents/assets/profile-stats.svg"
+          OWNER = "Nathaniel-Coulter"
+          TARGET = f"/repos/{OWNER}/{OWNER}/contents/assets/profile-stats.svg"
+          NOW = datetime.now(timezone.utc).replace(microsecond=0)
+          NY = ZoneInfo("America/New_York")
+          # Personal lower-bound estimate including work done offline through Dec 28.
+          # Choose None for the independent activity-only estimate instead.
+          PERSONAL_HOURS = 10_000
+          CUTOFF = int(datetime(2026, 12, 29, tzinfo=NY).timestamp())
+          CACHE = Path("public-metrics.json")
+          notes = Counter()
 
-          def github(path, method="GET", payload=None):
-              req = Request("https://api.github.com" + path,
-                  method=method,
-                  data=json.dumps(payload).encode() if payload is not None else None,
-                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
-                           "User-Agent": "profile-stats-workflow",
-                           "Accept": "application/vnd.github+json",
-                           "Content-Type": "application/json"})
-              with urlopen(req, timeout=30) as response:
-                  result = json.load(response)
-              if result.get("errors"):
-                  raise RuntimeError(result["errors"][0]["message"])
-              return result
+          def api(path, body=None, method=None, *, profile=False):
+              token = (os.getenv("PROFILE_READ") if profile else None) or os.environ["GH_TOKEN"]
+              req = Request("https://api.github.com" + path, method=method,
+                            data=None if body is None else json.dumps(body).encode(),
+                            headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+                                     "Content-Type": "application/json", "User-Agent": "profile-stats"})
+              for attempt in range(3):
+                  try:
+                      with urlopen(req, timeout=60) as res:
+                          doc = json.load(res)
+                      if isinstance(doc, dict) and doc.get("errors"):
+                          raise RuntimeError("GitHub GraphQL: " + doc["errors"][0]["message"])
+                      return doc
+                  except HTTPError as e:
+                      if e.code not in (500, 502, 503, 504) or method == "PUT" or attempt == 2:
+                          raise
+                      time.sleep(3 * (attempt + 1))
 
-          # Same reporting window and repository filters as GHStats' default card.
-          # https://github.com/rowkavdev/GitHub-profile-stats/blob/93608ca38ab5740d4b51fc5b41f5b65a8155dacc/src/lib/github.ts
-          query = """
-          query($login: String!) {
-            user(login: $login) {
-              login
-              repositories(first: 100, privacy: PUBLIC, ownerAffiliations: OWNER,
-                           isFork: false, orderBy: {field: STARGAZERS, direction: DESC}) {
-                nodes { stargazerCount }
-              }
-              contributionsCollection {
-                totalCommitContributions
-                totalPullRequestContributions
-                totalIssueContributions
-              }
-            }
-          }"""
-          user = github("/graphql", "POST", {"query": query, "variables": {"login": owner}})["data"]["user"]
-          if not user or user["login"].lower() != owner.lower():
-              raise ValueError("No matching profile returned. Keeping the previous card.")
+          def gql(fields, profile=False):
+              query = 'query($login:String!){ user(login:$login){login ' + fields + '} }'
+              u = api("/graphql", {"query": query, "variables": {"login": OWNER}}, profile=profile)["data"]["user"]
+              if not u or u["login"].lower() != OWNER.lower():
+                  raise ValueError("Profile lookup failed")
+              return u
 
-          def count(value):
-              if type(value) is not int or value < 0:
-                  raise ValueError("Incomplete GitHub data. Keeping the previous card.")
-              return value
+          def count(x):
+              if type(x) != int or x < 0:
+                  raise ValueError("Invalid or missing GitHub count")
+              return x
 
-          stats = user["contributionsCollection"]
-          commits = count(stats["totalCommitContributions"])
-          prs = count(stats["totalPullRequestContributions"])
-          issues = count(stats["totalIssueContributions"])
-          stars = sum(count(repo["stargazerCount"]) for repo in user["repositories"]["nodes"])
-          # GHStats estimates time from activity. These are not logged hours.
-          tenths = 5 * commits + 15 * prs + 4 * issues
-          hours = f"{tenths // 10:,}" + (f".{tenths % 10}" if tenths % 10 else "")
+          def intervals(year):
+              # Both GraphQL endpoints are inclusive. No overlapping New Years or leap-year limits.
+              for start, end in (("01-01T00:00:00","06-30T23:59:59"), ("07-01T00:00:00","12-31T23:59:59")):
+                  a, b = (f"{year}-{t}Z" for t in (start, end))
+                  now = NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
+                  if a <= now:
+                      yield a, min(b, now)
 
-          svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="540" height="142" viewBox="0 0 540 142" role="img" aria-labelledby="heading details">
-            <title id="heading">{owner}'s GitHub Stats</title>
-            <desc id="details">{hours} estimated hours and {commits:,} commit contributions in the past year. {stars:,} stars on public, non-fork repositories. Hours are estimated from commits, pull requests and issues.</desc>
-            <rect x=".75" y=".75" width="538.5" height="140.5" rx="10" fill="#020024" stroke="#090979" stroke-width="1.5"/>
-            <path d="M22 48H518 M180 64V124 M360 64V124" stroke="#22215b"/>
-            <g font-family="Segoe UI, Ubuntu, Arial, sans-serif" text-anchor="middle">
-              <text x="270" y="32" font-size="18" font-weight="bold" fill="#00d4ff">{owner}'s GitHub Stats</text>
-              <g fill="#eaeaea" font-size="25" font-weight="bold">
-                <text x="90" y="88">{hours}</text>
-                <text x="270" y="88">{stars:,}</text>
-                <text x="450" y="88">{commits:,}</text>
-              </g>
-              <g fill="#c1c9ec" font-size="13">
-                <text x="100" y="115">Est. hours</text>
-                <text x="280" y="115">Stars</text>
-                <text x="460" y="115">Commits</text>
-              </g>
-            </g>
-            <g fill="none" stroke="#0099ff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="57" cy="110.5" r="6.5"/><path d="M57 107v3.5l2.7 1.8"/>
-              <path d="M249 103l2.2 4.6 5.1.8-3.7 3.6.9 5-4.5-2.4-4.5 2.4.9-5-3.7-3.6 5.1-.8z"/>
-              <circle cx="418" cy="110.5" r="4.2"/><path d="M409.5 110.5h4.3m8.4 0h4.3"/>
-            </g>
-          </svg>'''
-          ET.fromstring(svg)
-          data = svg.encode("utf-8")
-          try:
-              previous = github(target + "?ref=main")
-          except HTTPError as error:
-              if error.code != 404:
-                  raise
-              previous = None
+          REPO_FIELDS = "nameWithOwner visibility isFork diskUsage defaultBranchRef {target {oid}}"
+          def add_repo(repos, r):
+              if not r or r["visibility"] != "PUBLIC" or r["isFork"] or not r["defaultBranchRef"]:
+                  return
+              name = r["nameWithOwner"]
+              oid = r["defaultBranchRef"]["target"]["oid"]
+              if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+",name) or not re.fullmatch(r"[0-9a-f]{40,64}",oid):
+                  raise ValueError("Unexpected repository identity")
+              repos[name] = (oid, r.get("diskUsage") or 0)
 
-          update = {"branch": "main", "message": "Refresh profile stats card",
-                    "content": base64.b64encode(data).decode("ascii")}
-          if previous is not None:
-              if base64.b64decode(previous["content"]) == data:
-                  print("Card already up to date.")
-                  raise SystemExit(0)
-              update["sha"] = previous["sha"]
-          github(target, "PUT", update)
-          print("Updated assets/profile-stats.svg")
+          def github_totals():
+              info = gql("createdAt contributionsCollection {contributionYears}", True)
+              years = set(info["contributionsCollection"]["contributionYears"])
+              years.update(range(int(info["createdAt"][:4]), NOW.year + 1))
+              credits, repos, stars = {}, {}, {}
+              for year in sorted(years):
+                  total = 0
+                  for a, b in intervals(year):
+                      c = gql('contributionsCollection(from:"' + a + '",to:"' + b + '"){'
+                              'totalCommitContributions commitContributionsByRepository(maxRepositories:100){'
+                              'repository {' + REPO_FIELDS + '}}}', True)["contributionsCollection"]
+                      # Never sum profile tiles, PRs, issues, branch totals or per-repo totals here.
+                      total += count(c["totalCommitContributions"])
+                      group = c["commitContributionsByRepository"]
+                      if len(group) >= 100:
+                          notes["half-years at repository discovery limit"] += 1
+                      for record in group:
+                          add_repo(repos, record["repository"])
+                  credits[year] = total
+              cursor = None
+              while True:
+                  r = gql('repositories(first:100,after:' + json.dumps(cursor) +
+                          ',privacy:PUBLIC,ownerAffiliations:OWNER,isFork:false){'
+                          'pageInfo{hasNextPage endCursor} nodes{stargazerCount ' + REPO_FIELDS + '}}')["repositories"]
+                  for item in r["nodes"]:
+                      stars[item["nameWithOwner"]] = count(item["stargazerCount"])
+                      add_repo(repos, item)
+                  page = r["pageInfo"]
+                  if not page["hasNextPage"]:
+                      break
+                  if not page["endCursor"] or page["endCursor"] == cursor:
+                      raise ValueError("Missing repository cursor")
+                  cursor = page["endCursor"]
+              if not stars or not sum(credits.values()):
+                  raise ValueError("Unexpected empty profile. Keeping the last good card.")
+              return credits, sum(stars.values()), repos
+
+          # Estimate coding intensity, never quality. Weights are adjustable heuristics.
+          weights = {}
+          for factor, exts in [
+              (1.20,"c cc cpp cxx h hh hpp cu cuh rs asm vhd sol"),
+              (1.05,"java cs go kotlin kt scala swift m mm jl f90 fs dart"),
+              (1.00,"py pyx pyi r rb ts tsx js jsx sh bash ps1 sql php lua ipynb pl hs ex"),
+              (0.85,"vue svelte html css scss sass less gradle cmake dockerfile makefile"),
+              (0.40,"yaml yml toml ini cfg tex bib")
+          ]:
+              weights.update({e:factor for e in exts.split()})
+          ignore_dirs = set("vendor vendors dist build generated node_modules .git .next .venv venv env "
+                            "third_party third-party site-packages __pycache__ .ipynb_checkpoints "
+                            "target coverage outputs results datasets data logs migrations-cache".split())
+          def classify(path):
+              p = PurePosixPath(path.lower())
+              if any(d in ignore_dirs for d in p.parts[:-1]):
+                  return None
+              if re.search(r"(?:^|[._-])(min|bundle|generated|g|designer|pb|autogen|lock)\.|_pb2(?:_grpc)?\.py$|^yarn\.lock$",p.name):
+                  return None
+              ext = p.suffix[1:] or p.name
+              return (ext, weights[ext]) if ext in weights else None
+
+          def git(folder, *args):
+              # Never check out the code, run hooks, initialize submodules or pass credentials to Git.
+              env = {"PATH":os.environ["PATH"], "HOME":folder, "GIT_TERMINAL_PROMPT":"0",
+                     "GIT_CONFIG_NOSYSTEM":"1", "GIT_LFS_SKIP_SMUDGE":"1"}
+              return subprocess.run(["git","-c","core.hooksPath=/dev/null","-c","protocol.allow=never",
+                                     "-c","protocol.https.allow=always",*args], cwd=folder, env=env,
+                                    capture_output=True, timeout=180, check=True).stdout
+
+          def notebook(folder, rev, path):
+              spec = rev + ":" + path
+              proc = lambda *a: git(folder, "--git-dir=repo.git", *a)
+              if not proc("ls-tree","-z",rev,"--",":(literal)"+path):
+                  return []
+              if int(proc("cat-file","-s",spec)) > 16_000_000:
+                  raise ValueError("Oversized notebook")
+              nb = json.loads(proc("cat-file","blob",spec))
+              return [s.strip() for cell in nb["cells"] if cell.get("cell_type")=="code"
+                      for s in "".join(cell["source"]).splitlines() if s.strip()]
+
+          def edits(folder, sha, parent):
+              raw = git(folder, "--git-dir=repo.git","diff-tree","--root","--no-commit-id","-r",
+                        "--no-ext-diff","--no-textconv","-M","--numstat","-z",sha)
+              it = iter(raw.split(b"\0"))
+              for record in it:
+                  if not record:
+                      continue
+                  a, d, path = record.split(b"\t",2)
+                  old = path
+                  if not path:  # A rename has a separate old and new path.
+                      old, path = next(it), next(it)
+                  path, old = (p.decode("utf-8","replace") for p in (path,old))
+                  kind = classify(path)
+                  if not kind or a==b"-" or d==b"-":
+                      continue
+                  a, d = int(a), int(d)
+                  if kind[0]=="ipynb":
+                      try:
+                          before = Counter(notebook(folder,sha+"^",old)) if parent else Counter()
+                          after = Counter(notebook(folder,sha,path))
+                          a, d = sum((after-before).values()), sum((before-after).values())
+                      except (ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                          notes["unreadable notebook changes excluded"] += 1
+                          continue
+                  if a+d:
+                      yield path, kind, a, d
+
+          def measure(folder, oid, parent, project_files):
+              cost, types, areas, n, lines = 0., set(), set(), 0, 0
+              for path, (ext, weight), a, d in edits(folder,oid,parent):
+                  # Matched +/- lines proxy for replacements. Bare deletion gets less weight.
+                  replaced = min(a,d)
+                  work = a-replaced + 1.25*replaced + 0.30*(d-replaced)
+                  # Diminishing returns for giant single-file dumps.
+                  work = min(250,work) + 250*math.log1p(max(0,work-250)/250)
+                  cost += work*weight
+                  lines += a+d
+                  n += 1
+                  types.add(ext)
+                  areas.add(str(PurePosixPath(path).parent))
+              if not n:
+                  return [0,0,0,0]
+              # Project breadth and cross-module integration, bounded to a 35% uplift.
+              integration = min(.35, .025*math.log2(1+project_files) +
+                                .02*math.log2(max(1,len(areas))) + .025*(len(types)-1))
+              # About 60 adjusted edits/hour + per-file setup. No fixed hours per commit.
+              minutes = (cost + 3*math.sqrt(n))*(1+integration)
+              return [round(minutes,2),n,lines,int(n>=8 or lines>=500)]
+
+          def authored(name, head):
+              page = 1
+              while True:
+                  params = urlencode(dict(sha=head, author=OWNER, per_page=100, page=page))
+                  items = api(f"/repos/{name}/commits?{params}")
+                  if not isinstance(items,list):
+                      raise ValueError("Invalid commit response")
+                  for item in items:
+                      who = item.get("author") or {}
+                      if who.get("login","").lower() != OWNER.lower() or who.get("type")=="Bot":
+                          continue
+                      oid = item["sha"]
+                      if not re.fullmatch("[0-9a-f]{40,64}", oid):
+                          raise ValueError("Bad commit SHA")
+                      c = item["commit"]
+                      date = int(datetime.fromisoformat(c["author"]["date"]).timestamp())
+                      # Profile credit is separate. Merge commits and routine automation
+                      # must not add coding effort, even if credited to a human account.
+                      auto = re.match(r"(?i)^(?:docs\(readme\): update repo stats|refresh profile stats card|"
+                                      r"update (?:github |profile |repo )?stats|chore\(deps(?:-dev)?\):|"
+                                      r"dependabot\b|renovate\b|auto[- ]generated\b|\[bot\])",c["message"])
+                      yield oid,date,len(item["parents"]),bool(auto)
+                  if len(items) < 100:
+                      break
+                  page += 1
+
+          def scan(name, head, size, previous, known):
+              if previous.get("head")==head:
+                  return previous
+              rows, todo = {}, []
+              for oid,ts,parents,auto in authored(name,head):
+                  if auto or parents>1:
+                      rows[oid]=[ts,0,0,0,0]
+                  elif oid in known:
+                      rows[oid]=known[oid]
+                  else:
+                      todo.append((oid,ts,parents))
+              if todo:
+                  # Bound disk and network use. Missing measurements never change GitHub credit.
+                  if size>750_000:
+                      notes["unmeasured commits in repositories over 750,000 KiB"] += len(todo)
+                      for oid,ts,_ in todo:
+                          rows[oid]=[ts,0,0,0,0]
+                      return {"head":None,"rows":rows}
+                  with tempfile.TemporaryDirectory() as folder:
+                      git(folder,"clone","--quiet","--bare","--single-branch","--no-tags",
+                          "https://github.com/"+name+".git","repo.git")
+                      files = git(folder,"--git-dir=repo.git","ls-tree","-rz","--name-only",head)
+                      project_files = sum(1 for f in files.split(b"\0") if f and classify(f.decode("utf-8","replace")))
+                      for oid,ts,parents in todo:
+                          rows[oid]=[ts,*measure(folder,oid,parents,project_files)]
+              return {"head":head,"rows":rows}
+
+          def aggregate(repos):
+              try:
+                  prior = json.loads(CACHE.read_text())
+              except (OSError,ValueError):
+                  prior = {}
+              updated, unique, names, measured = {}, {}, Counter(), {}
+              for name,(head,size) in sorted(repos.items()):
+                  old = prior.get(name,{})
+                  # Reserve one record per SHA even when two repositories share history.
+                  known = {k:v for k,v in old.get("rows",{}).items() if old.get("head") or v[1]>0}
+                  known.update(measured)
+                  try:
+                      record = scan(name,head,size,old,known)
+                  except (subprocess.SubprocessError, HTTPError) as exc:
+                      if isinstance(exc,HTTPError) and exc.code not in (404,409,451):
+                          raise
+                      # A renamed repository or a ref change should not erase known work.
+                      notes["public repos pending refresh"] += 1
+                      record = old if old else {"head":None,"rows":{}}
+                  updated[name] = record
+                  if record["head"]:
+                      measured.update(record["rows"])
+                  for sha,row in record["rows"].items():
+                      names[sha] += 1
+                      if sha not in unique or row[1] > unique[sha][1]:
+                          unique[sha] = row
+              if not unique or not any(r[1]>0 for r in unique.values()):
+                  raise RuntimeError("Source history unavailable. Keeping last successful card.")
+              # No code, patches, emails, commit messages or private repository data in this cache.
+              CACHE.write_text(json.dumps(updated,separators=(",",":")))
+              return list(unique.values()),sum(names.values())-len(names)
+
+          def sessions(rows):
+              # Group across repos too. Within each session take the larger measure of
+              # elapsed work and patch size, so the same time is never added twice.
+              active = sorted(r for r in rows if r[1]>0)
+              total = 0.
+              last = None
+              patch = span = 0.
+              for ts,minutes,*_ in active:
+                  if last is None or ts-last>90*60:
+                      total += max(patch,span)
+                      patch,span = 0., 10.
+                  else:
+                      span += min(60., (ts-last)/60.)
+                  patch += minutes
+                  last = ts
+              return (total + max(patch,span))/60
+
+          def estimate(rows):
+              # Historical model is always computed independently. Never add old modeled
+              # work a second time on top of the user's personal historical estimate.
+              years = defaultdict(list)
+              for row in rows:
+                  if row[0] <= NOW.timestamp():
+                      years[datetime.fromtimestamp(row[0],timezone.utc).year].append(row)
+              model = {y:sessions(group) for y,group in years.items()}
+              if PERSONAL_HOURS is None:
+                  return f"~{round(sum(model.values())):,}",model,0
+              new = [r for r in rows if CUTOFF<=r[0]<=NOW.timestamp()]
+              extra = min(sessions(new),max(0,(NOW.timestamp()-CUTOFF)/3600))
+              # Display increments of ten hours rather than implying stopwatch accuracy.
+              return f"{PERSONAL_HOURS+10*int(extra/10):,}+",model,extra
+
+          def report(credits, stars, rows, repeats, hours, model, extra):
+              path = os.getenv("GITHUB_STEP_SUMMARY")
+              if not path:
+                  return
+              text = ["## Lifetime profile statistics", "",
+                      f"**{sum(credits.values()):,} GitHub commit contributions** across all visible years. "
+                      f"**{stars:,} stars** on owned public non-fork repositories.", "",
+                      f"Public default branches inspected: **{len(rows):,} unique authored SHAs**, "
+                      f"{repeats:,} duplicates removed. This diagnostic uses a different scope from profile credit.", "",
+                      "| UTC year | GitHub commit credit | Public authored SHAs | Source commits | Large changes | Model hours |",
+                      "| --- | ---: | ---: | ---: | ---: | ---: |"]
+              for year in sorted(set(model)|set(credits)):
+                  group=[r for r in rows if datetime.fromtimestamp(r[0],timezone.utc).year==year]
+                  text.append(f"| {year} | {credits.get(year,0):,} | {len(group):,} | {sum(r[1]>0 for r in group):,} | "
+                              f"{sum(r[-1] for r in group):,} | {model.get(year,0):,.1f} |")
+              text += ["",f"**Public history model alone: {sum(model.values()):,.1f} h.** "
+                       "This heuristic uses author times, edit volume, source type and project breadth. "
+                       "It cannot see uncommitted work, code inside archives or actual elapsed coding time. "
+                       "A large change has 8+ source files or 500+ changed source lines. "
+                       "Merge commits, known automation and non-source edits get no model hours.", ""]
+              if PERSONAL_HOURS is not None:
+                  text += [f"**Card: {hours} h.** Personal estimate of {PERSONAL_HOURS:,}+ h through Dec 28, 2026 "
+                           f"(New York), including offline work, plus {extra:,.1f} estimated hours since, shown in tens. "
+                           "Only later activity is added. Work uploaded long after it was written can bias the estimate."]
+              else:
+                  text += [f"**Card: {hours} h.** Activity model only."]
+              text += ["","Only public Git history is used for effort. Profile credit is limited to what the "
+                       "read token can see. Branch-only commits and inaccessible history may be absent."]
+              for key,n in notes.items():
+                  text.append(f"- {key}: {n}")
+              with open(path,"a") as f:
+                  f.write("\n".join(text)+"\n")
+
+          def render(hours, stars, commits):
+              label = "Personal est. + activity" if PERSONAL_HOURS is not None else "Activity estimate"
+              provenance = ("Personal estimate including offline work through December 28, 2026, plus later modeled activity."
+                            if PERSONAL_HOURS is not None else "Estimate from public Git activity only.")
+              svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="576" height="156" viewBox="0 0 576 156" role="img" aria-labelledby="title info">
+                <title id="title">{OWNER}'s GitHub Stats</title>
+                <desc id="info">{hours} estimated coding hours. {provenance} {stars:,} stars on owned public non-fork repositories. {commits:,} commit contributions credited by GitHub across all visible years.</desc>
+                <rect x=".75" y=".75" width="574.5" height="154.5" rx="10" fill="#020024" stroke="#17176a" stroke-width="1.5"/>
+                <path d="M22 48H554 M192 64V138 M384 64V138" stroke="#252459"/>
+                <g font-family="Segoe UI, Ubuntu, Arial, sans-serif" text-anchor="middle">
+                  <text x="288" y="32" font-size="18" font-weight="bold" fill="#00d4ff">{OWNER}'s GitHub Stats</text>
+                  <g fill="#f4f7ff" font-size="26" font-weight="bold">
+                    <text x="96" y="87">{hours}</text>
+                    <text x="288" y="87">{stars:,}</text>
+                    <text x="480" y="87">{commits:,}</text>
+                  </g>
+                  <g fill="#d0d7f6" font-size="13">
+                    <text x="106" y="110">Coding hours</text>
+                    <text x="298" y="110">Stars</text>
+                    <text x="490" y="110">Commits</text>
+                  </g>
+                  <g fill="#a0abc9" font-size="11">
+                    <text x="96" y="131">{label}</text>
+                    <text x="288" y="131">Public repositories</text>
+                    <text x="480" y="131">All years · GitHub credit</text>
+                  </g>
+                </g>
+                <g fill="none" stroke="#0099ff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="53" cy="105.5" r="6.5"/><path d="M53 102v3.5l2.8 1.9"/>
+                  <path d="M268 98l2.2 4.6 5.1.8-3.7 3.6.9 5-4.5-2.4-4.5 2.4.9-5-3.7-3.6 5.1-.8z"/>
+                  <circle cx="447" cy="105.5" r="4.2"/><path d="M438.5 105.5h4.3m8.4 0h4.3"/>
+                </g>
+              </svg>'''
+              ET.fromstring(svg)
+              return svg.encode("utf-8")
+
+          def publish(data):
+              try:
+                  previous = api(TARGET + "?ref=main")
+              except HTTPError as e:
+                  if e.code != 404:
+                      raise
+                  previous = None
+              body = {"branch":"main","message":"Refresh profile stats card",
+                      "content":base64.b64encode(data).decode("ascii")}
+              if previous is not None:
+                  if base64.b64decode(previous["content"]) == data:
+                      print("Profile card unchanged.")
+                      return
+                  body["sha"] = previous["sha"]
+              api(TARGET,body,"PUT")
+              print("Updated assets/profile-stats.svg")
+
+          def main():
+              credits,stars,repos = github_totals()
+              rows,repeats = aggregate(repos)
+              hours,model,extra = estimate(rows)
+              report(credits,stars,rows,repeats,hours,model,extra)
+              publish(render(hours,stars,sum(credits.values())))
+
+          if __name__ == "__main__":
+              main()
           PY
