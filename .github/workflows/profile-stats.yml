@@ -1,0 +1,131 @@
+name: Refresh profile stats
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/profile-stats.yml']
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4,16 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: profile-stats-svg
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.repository == 'Nathaniel-Coulter/Nathaniel-Coulter' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read public GitHub stats and save the card if changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import xml.etree.ElementTree as ET
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          owner = "Nathaniel-Coulter"
+          target = f"/repos/{owner}/{owner}/contents/assets/profile-stats.svg"
+
+          def github(path, method="GET", payload=None):
+              req = Request("https://api.github.com" + path,
+                  method=method,
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                           "User-Agent": "profile-stats-workflow",
+                           "Accept": "application/vnd.github+json",
+                           "Content-Type": "application/json"})
+              with urlopen(req, timeout=30) as response:
+                  result = json.load(response)
+              if result.get("errors"):
+                  raise RuntimeError(result["errors"][0]["message"])
+              return result
+
+          # Same reporting window and repository filters as GHStats' default card.
+          # https://github.com/rowkavdev/GitHub-profile-stats/blob/93608ca38ab5740d4b51fc5b41f5b65a8155dacc/src/lib/github.ts
+          query = """
+          query($login: String!) {
+            user(login: $login) {
+              login
+              repositories(first: 100, privacy: PUBLIC, ownerAffiliations: OWNER,
+                           isFork: false, orderBy: {field: STARGAZERS, direction: DESC}) {
+                nodes { stargazerCount }
+              }
+              contributionsCollection {
+                totalCommitContributions
+                totalPullRequestContributions
+                totalIssueContributions
+              }
+            }
+          }"""
+          user = github("/graphql", "POST", {"query": query, "variables": {"login": owner}})["data"]["user"]
+          if not user or user["login"].lower() != owner.lower():
+              raise ValueError("No matching profile returned. Keeping the previous card.")
+
+          def count(value):
+              if type(value) is not int or value < 0:
+                  raise ValueError("Incomplete GitHub data. Keeping the previous card.")
+              return value
+
+          stats = user["contributionsCollection"]
+          commits = count(stats["totalCommitContributions"])
+          prs = count(stats["totalPullRequestContributions"])
+          issues = count(stats["totalIssueContributions"])
+          stars = sum(count(repo["stargazerCount"]) for repo in user["repositories"]["nodes"])
+          # GHStats estimates time from activity. These are not logged hours.
+          tenths = 5 * commits + 15 * prs + 4 * issues
+          hours = f"{tenths // 10:,}" + (f".{tenths % 10}" if tenths % 10 else "")
+
+          svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="540" height="142" viewBox="0 0 540 142" role="img" aria-labelledby="heading details">
+            <title id="heading">{owner}'s GitHub Stats</title>
+            <desc id="details">{hours} estimated hours and {commits:,} commit contributions in the past year. {stars:,} stars on public, non-fork repositories. Hours are estimated from commits, pull requests and issues.</desc>
+            <rect x=".75" y=".75" width="538.5" height="140.5" rx="10" fill="#020024" stroke="#090979" stroke-width="1.5"/>
+            <path d="M22 48H518 M180 64V124 M360 64V124" stroke="#22215b"/>
+            <g font-family="Segoe UI, Ubuntu, Arial, sans-serif" text-anchor="middle">
+              <text x="270" y="32" font-size="18" font-weight="bold" fill="#00d4ff">{owner}'s GitHub Stats</text>
+              <g fill="#eaeaea" font-size="25" font-weight="bold">
+                <text x="90" y="88">{hours}</text>
+                <text x="270" y="88">{stars:,}</text>
+                <text x="450" y="88">{commits:,}</text>
+              </g>
+              <g fill="#c1c9ec" font-size="13">
+                <text x="100" y="115">Est. hours</text>
+                <text x="280" y="115">Stars</text>
+                <text x="460" y="115">Commits</text>
+              </g>
+            </g>
+            <g fill="none" stroke="#0099ff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="57" cy="110.5" r="6.5"/><path d="M57 107v3.5l2.7 1.8"/>
+              <path d="M249 103l2.2 4.6 5.1.8-3.7 3.6.9 5-4.5-2.4-4.5 2.4.9-5-3.7-3.6 5.1-.8z"/>
+              <circle cx="418" cy="110.5" r="4.2"/><path d="M409.5 110.5h4.3m8.4 0h4.3"/>
+            </g>
+          </svg>'''
+          ET.fromstring(svg)
+          data = svg.encode("utf-8")
+          try:
+              previous = github(target + "?ref=main")
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              previous = None
+
+          update = {"branch": "main", "message": "Refresh profile stats card",
+                    "content": base64.b64encode(data).decode("ascii")}
+          if previous is not None:
+              if base64.b64decode(previous["content"]) == data:
+                  print("Card already up to date.")
+                  raise SystemExit(0)
+              update["sha"] = previous["sha"]
+          github(target, "PUT", update)
+          print("Updated assets/profile-stats.svg")
+          PY
