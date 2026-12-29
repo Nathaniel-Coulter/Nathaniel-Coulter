@@ -1,24 +1,29 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="540" height="142" viewBox="0 0 540 142" role="img" aria-labelledby="heading details">
-  <title id="heading">Nathaniel-Coulter's GitHub Stats</title>
-  <desc id="details">727.8 estimated hours and 919 commit contributions in the past year. 36 stars on public, non-fork repositories. Hours are estimated from commits, pull requests and issues.</desc>
-  <rect x=".75" y=".75" width="538.5" height="140.5" rx="10" fill="#020024" stroke="#090979" stroke-width="1.5"/>
-  <path d="M22 48H518 M180 64V124 M360 64V124" stroke="#22215b"/>
-  <g font-family="Segoe UI, Ubuntu, Arial, sans-serif" text-anchor="middle">
-    <text x="270" y="32" font-size="18" font-weight="bold" fill="#00d4ff">Nathaniel-Coulter's GitHub Stats</text>
-    <g fill="#eaeaea" font-size="25" font-weight="bold">
-      <text x="90" y="88">727.8</text>
-      <text x="270" y="88">36</text>
-      <text x="450" y="88">919</text>
-    </g>
-    <g fill="#c1c9ec" font-size="13">
-      <text x="100" y="115">Est. hours</text>
-      <text x="280" y="115">Stars</text>
-      <text x="460" y="115">Commits</text>
-    </g>
-  </g>
-  <g fill="none" stroke="#0099ff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
-    <circle cx="57" cy="110.5" r="6.5"/><path d="M57 107v3.5l2.7 1.8"/>
-    <path d="M249 103l2.2 4.6 5.1.8-3.7 3.6.9 5-4.5-2.4-4.5 2.4.9-5-3.7-3.6 5.1-.8z"/>
-    <circle cx="418" cy="110.5" r="4.2"/><path d="M409.5 110.5h4.3m8.4 0h4.3"/>
-  </g>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="576" height="156" viewBox="0 0 576 156" role="img" aria-labelledby="title info">
+      <title id="title">Nathaniel-Coulter's GitHub Stats</title>
+      <desc id="info">10,000+ estimated coding hours. Personal estimate including offline work through December 28, 2026, plus later modeled activity. 36 stars on owned public non-fork repositories. 1,759 commit contributions credited by GitHub across all visible years.</desc>
+      <rect x=".75" y=".75" width="574.5" height="154.5" rx="10" fill="#020024" stroke="#17176a" stroke-width="1.5"/>
+      <path d="M22 48H554 M192 64V138 M384 64V138" stroke="#252459"/>
+      <g font-family="Segoe UI, Ubuntu, Arial, sans-serif" text-anchor="middle">
+        <text x="288" y="32" font-size="18" font-weight="bold" fill="#00d4ff">Nathaniel-Coulter's GitHub Stats</text>
+        <g fill="#f4f7ff" font-size="26" font-weight="bold">
+          <text x="96" y="87">10,000+</text>
+          <text x="288" y="87">36</text>
+          <text x="480" y="87">1,759</text>
+        </g>
+        <g fill="#d0d7f6" font-size="13">
+          <text x="106" y="110">Coding hours</text>
+          <text x="298" y="110">Stars</text>
+          <text x="490" y="110">Commits</text>
+        </g>
+        <g fill="#a0abc9" font-size="11">
+          <text x="96" y="131">Personal est. + activity</text>
+          <text x="288" y="131">Public repositories</text>
+          <text x="480" y="131">All years · GitHub credit</text>
+        </g>
+      </g>
+      <g fill="none" stroke="#0099ff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="53" cy="105.5" r="6.5"/><path d="M53 102v3.5l2.8 1.9"/>
+        <path d="M268 98l2.2 4.6 5.1.8-3.7 3.6.9 5-4.5-2.4-4.5 2.4.9-5-3.7-3.6 5.1-.8z"/>
+        <circle cx="447" cy="105.5" r="4.2"/><path d="M438.5 105.5h4.3m8.4 0h4.3"/>
+      </g>
+    </svg>
